@@ -22,6 +22,7 @@
             const sources = new Set(incoming.map((edge) => edge.from));
             const destinations = new Set(outgoing.map((edge) => edge.to));
             const incomingStatus = sources.size > 3 || incoming.some((edge) => assess(edge.from).status !== 'valid') ? 'unknown' : 'valid';
+            const estimateIncomingStatus = sources.size > 3 || incoming.some((edge) => assess(edge.from).estimateStatus !== 'valid') ? 'unknown' : 'valid';
             const inTotal = incoming.reduce((sum, edge) => sum + edge.amount, 0);
             const outTotal = outgoing.reduce((sum, edge) => sum + edge.amount, 0);
             const capacity = plans.get(id).workforce;
@@ -32,7 +33,8 @@
             if (incoming.length && outgoing.length) warnings.push('transit mode and local use require verification');
             const invalid = outTotal > 0 && capacity !== null && outTotal > capacity + inTotal;
             const status = invalid ? 'invalid' : warnings.length ? 'unknown' : 'valid';
-            const assessment = {status, incomingStatus, warnings};
+            const estimateStatus = invalid || estimateIncomingStatus === 'unknown' || destinations.size > 1 || (outTotal > 0 && capacity === null) ? 'unknown' : 'valid';
+            const assessment = {status, incomingStatus, estimateStatus, estimateIncomingStatus, warnings};
             visiting.delete(id);
             result.set(id, assessment);
             return assessment;

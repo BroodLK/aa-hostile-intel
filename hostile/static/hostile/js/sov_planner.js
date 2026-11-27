@@ -172,7 +172,7 @@
             return {
                 incoming, outgoing,
                 power: balance(plan.power, plan.upgrades.map((upgrade) => upgrade.power), plan.upgrades.map((upgrade) => upgrade.power_production), 0),
-                workforce: transferAssessments.get(id).incomingStatus === 'unknown' || (incoming && outgoing) ? null : balance(plan.workforce, plan.upgrades.map((upgrade) => upgrade.workforce), plan.upgrades.map((upgrade) => upgrade.workforce_production), incoming - outgoing),
+                workforce: transferAssessments.get(id).estimateIncomingStatus === 'unknown' ? null : balance(plan.workforce, plan.upgrades.map((upgrade) => upgrade.workforce), plan.upgrades.map((upgrade) => upgrade.workforce_production), incoming - outgoing),
             };
         }
 

@@ -37,3 +37,17 @@ test('treats transit modes and routing limits conservatively', () => {
     const limited = assessTransfers(plans, ['a', 'b', 'c', 'd'].map((from) => ({from, to: 'e', amount: 1})));
     assert.equal(limited.get('e').incomingStatus, 'unknown');
 });
+
+test('allows estimated balances through transit while retaining uncertainty and rejecting impossible sources', () => {
+    const plans = new Map([['a', {workforce: 100}], ['b', {workforce: 30}], ['c', {workforce: 20}]]);
+    const edges = [{from: 'a', to: 'b', amount: 10}, {from: 'b', to: 'c', amount: 10}];
+    let result = assessTransfers(plans, edges);
+    assert.equal(result.get('b').status, 'unknown');
+    assert.equal(result.get('c').incomingStatus, 'unknown');
+    assert.equal(result.get('b').estimateIncomingStatus, 'valid');
+    assert.equal(result.get('c').estimateIncomingStatus, 'valid');
+    plans.get('a').workforce = 5;
+    result = assessTransfers(plans, edges);
+    assert.equal(result.get('b').estimateIncomingStatus, 'unknown');
+    assert.equal(result.get('c').estimateIncomingStatus, 'unknown');
+});

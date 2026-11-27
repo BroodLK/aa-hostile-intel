@@ -102,7 +102,9 @@ test('multi-hop transfer creates links and identifies planned transit', async ()
     assert.match(get('sov-transfers').textContent, /Alpha → Beta: 20/);
     assert.match(get('sov-transfers').textContent, /Beta → Gamma: 20/);
     assert.match(get('sov-systems').textContent, /Planned transit/);
-    assert.match(mapNode('3').textContent, /Workforce: Unknown/);
+    assert.match(mapNode('2').textContent, /Workforce: 40/);
+    assert.match(mapNode('3').textContent, /Workforce: 30/);
+    assert.match(mapNode('3').className, /btn-outline-secondary/);
     get('sov-export').click();
     assert.equal(JSON.parse(await exported().text()).transfers.length, 2);
     findButton(get('sov-transfers'), 'Remove').click();
