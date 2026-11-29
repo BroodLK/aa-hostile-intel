@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [0.0.44] - 2026-11-29
+
+### Changed
+
+- **Workforce Transfers**: Estimate balances through transit hubs while retaining verification warnings and marking impossible or uncertain downstream transfers as unknown.
+
 ## [0.0.43] - 2026-11-27
 
 ### Changed
