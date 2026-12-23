@@ -23,7 +23,7 @@ from hostile.models import (
     HostileCorporation,
     StructureTimer,
 )
-from hostile.services.esi_client import esi_client
+from hostile.services.esi_client import ESI_LIMIT_EXCEPTIONS, esi_client
 
 logger = get_extension_logger(__name__)
 
@@ -285,9 +285,13 @@ class SovAnalysisEngine:
             }
 
         aid = int(alliance.alliance_id)
-        sov_systems_raw = esi_client.get_sovereignty_systems()
-        sov_structures_raw = esi_client.get_sovereignty_structures()
-        sov_map_raw = esi_client.get_sovereignty_map()
+        try:
+            sov_systems_raw = esi_client.get_sovereignty_systems()
+            sov_structures_raw = esi_client.get_sovereignty_structures()
+            sov_map_raw = esi_client.get_sovereignty_map()
+        except ESI_LIMIT_EXCEPTIONS as exc:
+            logger.warning("Sovereignty data unavailable, ESI is rate limited: %s", exc)
+            sov_systems_raw = sov_structures_raw = sov_map_raw = []
 
         systems_dict: dict[int, dict[str, Any]] = {}
 
@@ -869,17 +873,32 @@ class SovAnalysisEngine:
                 "success": False,
             }
 
-        total_members = 0
         valid_corp_ids = []
-
         for cid in corp_ids:
             try:
-                corp_id_int = int(cid)
+                valid_corp_ids.append(int(cid))
             except (ValueError, TypeError):
                 continue
 
-            valid_corp_ids.append(corp_id_int)
-            corp_info = esi_client.get_corporation_info(corp_id_int)
+        # Fetch everything before writing, so a rate limit cannot leave a half-applied sync
+        corp_infos = {
+            corp_id: esi_client.get_corporation_info(corp_id)
+            for corp_id in valid_corp_ids
+        }
+        alliance_info = esi_client.get_alliance_info(alliance.alliance_id)
+
+        total_members = 0
+        for corp_id_int in valid_corp_ids:
+            corp_info = corp_infos[corp_id_int]
+            corp = HostileCorporation.objects.filter(corporation_id=corp_id_int).first()
+            if corp and corp_info is None:
+                # ESI could not describe this corporation right now; keep what is known
+                total_members += corp.member_count
+                if corp.alliance_id != alliance.pk:
+                    corp.alliance = alliance
+                    corp.save(update_fields=["alliance", "updated_at"])
+                continue
+
             name = _get_val(corp_info, "name") or f"Corporation {corp_id_int}"
             ticker = _get_val(corp_info, "ticker") or ""
             m_count_raw = _get_val(corp_info, "member_count", 0)
@@ -890,7 +909,6 @@ class SovAnalysisEngine:
 
             total_members += m_count
 
-            corp = HostileCorporation.objects.filter(corporation_id=corp_id_int).first()
             subcap_est = max(1, int(m_count * 0.15)) if m_count > 0 else 0
             cap_est = max(1, int(m_count * 0.03)) if m_count >= 50 else 0
             if corp:
@@ -936,16 +954,15 @@ class SovAnalysisEngine:
             except Exception as e:
                 logger.debug("Failed zkill update for corp %s: %s", corp_id_int, e)
 
-        # Fetch alliance info for executor corporation designation
+        # Executor corporation designation
         try:
-            alliance_info = esi_client.get_alliance_info(alliance.alliance_id)
             if alliance_info and _get_val(alliance_info, "executor_corporation_id"):
                 alliance.executor_corp_id = int(
                     _get_val(alliance_info, "executor_corporation_id")
                 )
         except Exception as e:
             logger.debug(
-                "Failed to fetch alliance info for executor corp %s: %s",
+                "Failed to read executor corp for alliance %s: %s",
                 alliance.alliance_id,
                 e,
             )

@@ -1186,9 +1186,7 @@ class ZKillViewsTestCase(TestCase):
             id=30002187,
             defaults={"name": "Amamake", "x": 1e16, "y": 2e16, "z": 3e16},
         )
-        dest_sys.x = (
-            10000000000000000.0 + 9.4607304725808e16
-        )  # 10 Light Years delta along X axis
+        dest_sys.x = 10000000000000000.0 + 9.46e16  # 10 Light Years delta along X axis
         dest_sys.y = 20000000000000000.0
         dest_sys.z = 30000000000000000.0
         dest_sys.save()
@@ -1508,10 +1506,9 @@ class ZKillViewsTestCase(TestCase):
             route = esi_client.get_route(30000142, 30002187, flag="secure")
             self.assertEqual(route, [30000142, 30002187])
 
-            # Test flat list format
-            mock_fetch.return_value = [30000142, 30002187]
-            route_flat = esi_client.get_route(30000142, 30002187, flag="shortest")
-            self.assertEqual(route_flat, [30000142, 30002187])
+            # Test unreachable destination
+            mock_fetch.return_value = None
+            self.assertIsNone(esi_client.get_route(30000142, 30002187))
 
             # Test same system
             route_same = esi_client.get_route(30000142, 30000142)

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [0.0.45] - 2026-12-23
+
+### Changed
+
+- **Stargate Jumps**: Calculate shortest routes from the SDE stargate map instead of requesting each one from ESI. ESI is still used for security-weighted routes.
+- **ESI Rate Limits**: Reschedule background tasks for when ESI's limit resets instead of sleeping and retrying, and honor `Retry-After`.
+- **ESI Compatibility Date**: Pin the date in the app instead of following the installed django-esi version, and remove fallbacks to retired sovereignty and route endpoints.
+- **Timer Sync**: Create missing eveuniverse systems and types from the SDE instead of ESI.
+- **Tests**: Answer unmocked ESI and zKillboard requests locally.
+
+### Fixed
+
+- **Light Years**: Use EVE's light year (9.46e15 m), so distances match in-game jump ranges.
+- **Alliance Members**: Keep member corporations and their details when ESI is unavailable.
+- **Bulk Lookups**: Split name, ID and affiliation requests to ESI's size limits.
+- **Structure Types**: Prefer published types when names collide, and hide NPC and test variants from the structure type list.
+
 ## [0.0.44] - 2026-11-29
 
 ### Changed

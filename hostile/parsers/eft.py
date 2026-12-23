@@ -11,6 +11,7 @@ from eve_sde.models import ItemType, TypeEffect
 
 # AA Hostile Intel
 from hostile.models import StructureFitting, StructureModule
+from hostile.sde import find_item_type
 
 SLOT_HIGH = "HIGH"
 SLOT_MED = "MED"
@@ -270,7 +271,7 @@ class StructureFittingParser:
 
         hull_item_type = None
         if hull_name:
-            hull_item_type = ItemType.objects.filter(name__iexact=hull_name).first()
+            hull_item_type = find_item_type(hull_name)
 
         slots: dict[str, list[dict[str, Any]]] = {
             SLOT_HIGH: [],
@@ -340,11 +341,7 @@ class StructureFittingParser:
                     item_raw = item_raw[: paren_match.start()].strip()
 
             raw_items.append(item_raw)
-            item_type = ItemType.objects.filter(name__iexact=item_raw).first()
-
-            if not item_type:
-                # Try prefix/contains search if exact match fails
-                item_type = ItemType.objects.filter(name__icontains=item_raw).first()
+            item_type = find_item_type(item_raw, partial=True)
 
             # If inside an explicit slot header section (High Power Slots, Service Slots, etc.), respect that header
             if current_slot_header:
@@ -365,11 +362,7 @@ class StructureFittingParser:
                 slots[slot_type].append(slot_entry)
 
             if charge_raw:
-                charge_type = ItemType.objects.filter(name__iexact=charge_raw).first()
-                if not charge_type:
-                    charge_type = ItemType.objects.filter(
-                        name__icontains=charge_raw
-                    ).first()
+                charge_type = find_item_type(charge_raw, partial=True)
                 slots[SLOT_CHARGE].append(
                     {
                         "module_name": charge_type.name if charge_type else charge_raw,
@@ -389,15 +382,10 @@ class StructureFittingParser:
                 for m in raw_items
             ):
                 hull_name = "Keepstar"
-                hull_item_type = ItemType.objects.filter(
-                    name__iexact="Keepstar"
-                ).first()
+                hull_item_type = find_item_type("Keepstar")
             elif any("standup" in m.lower() for m in raw_items):
                 hull_name = "Structure"
-                hull_item_type = (
-                    ItemType.objects.filter(name__iexact="Citadel").first()
-                    or ItemType.objects.filter(name__iexact="Astrahus").first()
-                )
+                hull_item_type = find_item_type("Citadel") or find_item_type("Astrahus")
 
         return {
             "hull_type_name": hull_name,

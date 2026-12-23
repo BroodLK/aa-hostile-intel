@@ -10,18 +10,20 @@ from django.core.cache import cache
 
 # Alliance Auth
 from allianceauth.services.hooks import get_extension_logger
+from esi.decorators import rate_limit_retry_task
 
 # AA Hostile Intel
 from hostile.models import HostileAlliance, HostileCorporation
-from hostile.services.esi_client import esi_client
+from hostile.services.esi_client import ESI_LIMIT_EXCEPTIONS, esi_client
 from hostile.services.sov_engine import SovAnalysisEngine
 from hostile.services.zkill_client import zkill_client
 
 logger = get_extension_logger(__name__)
 
 
-@shared_task
-def update_sovereignty_intelligence() -> str:
+@shared_task(bind=True)
+@rate_limit_retry_task
+def update_sovereignty_intelligence(self) -> str:
     """Polls public ESI sovereignty structures and sovereignty map to update alliance vulnerability timezone profiles and systems held"""
     logger.info(
         "Starting background synchronization of public ESI sovereignty structures and map..."
@@ -46,8 +48,9 @@ def update_sovereignty_intelligence() -> str:
     return msg
 
 
-@shared_task
-def update_sovereignty_campaigns() -> str:
+@shared_task(bind=True)
+@rate_limit_retry_task
+def update_sovereignty_campaigns(self) -> str:
     """Polls public ESI sovereignty campaigns and synchronizes upcoming contest timers"""
     logger.info(
         "Starting background synchronization of public ESI sovereignty campaigns..."
@@ -61,6 +64,43 @@ def update_sovereignty_campaigns() -> str:
     msg = f"Successfully synchronized {len(timers)} active sovereignty campaign timers."
     logger.info(msg)
     return msg
+
+
+@shared_task(bind=True)
+@rate_limit_retry_task
+def sync_alliance_membership(self, alliance_id: int) -> bool:
+    """Synchronizes member corporations, character numbers and sovereignty held for an alliance from ESI"""
+    alliance = HostileAlliance.objects.filter(alliance_id=alliance_id).first()
+    if not alliance:
+        return False
+    SovAnalysisEngine.sync_alliance_members_and_corps(alliance)
+    SovAnalysisEngine.sync_alliance_sovereignty_held_single(alliance)
+    return True
+
+
+def _sync_membership_or_defer(alliance: HostileAlliance) -> None:
+    """
+    Runs the ESI part of an alliance sync. If ESI is rate limited, only this part is queued for
+    later, so the caller does not have to repeat its zKillboard requests.
+    """
+    try:
+        SovAnalysisEngine.sync_alliance_members_and_corps(alliance)
+        SovAnalysisEngine.sync_alliance_sovereignty_held_single(alliance)
+    except ESI_LIMIT_EXCEPTIONS as exc:
+        logger.warning(
+            "ESI is rate limited, deferring membership sync of %s: %s",
+            alliance.alliance_name,
+            exc,
+        )
+        sync_alliance_membership.apply_async(
+            args=[alliance.alliance_id], countdown=int(exc.reset) + 1
+        )
+    except Exception as exc:
+        logger.warning(
+            "Error syncing member corps / sov held for alliance %s: %s",
+            alliance.alliance_name,
+            exc,
+        )
 
 
 @shared_task(time_limit=7200)
@@ -82,15 +122,7 @@ def update_all_zkill_stats() -> str:
         for alliance in alliances:
             if zkill_client.update_alliance_stats(alliance):
                 alliance_count += 1
-            try:
-                SovAnalysisEngine.sync_alliance_members_and_corps(alliance)
-                SovAnalysisEngine.sync_alliance_sovereignty_held_single(alliance)
-            except Exception as exc:
-                logger.warning(
-                    "Error syncing member corps / sov held for alliance %s: %s",
-                    alliance.alliance_name,
-                    exc,
-                )
+            _sync_membership_or_defer(alliance)
 
         corps = HostileCorporation.objects.all()
         corp_count = 0
@@ -111,24 +143,16 @@ def sync_alliance_zkill_stats(alliance_id: int) -> bool:
     try:
         alliance = HostileAlliance.objects.get(alliance_id=alliance_id)
         res = zkill_client.update_alliance_stats(alliance)
-        try:
-            SovAnalysisEngine.sync_alliance_members_and_corps(alliance)
-            SovAnalysisEngine.sync_alliance_sovereignty_held_single(alliance)
-            for corp in alliance.corporations.all():
-                try:
-                    zkill_client.update_corporation_stats(corp)
-                except Exception as c_exc:
-                    logger.debug(
-                        "Error syncing zkill stats for member corp %s: %s",
-                        corp.corporation_id,
-                        c_exc,
-                    )
-        except Exception as exc:
-            logger.warning(
-                "Error syncing member corps / sov held for alliance %s: %s",
-                alliance.alliance_name,
-                exc,
-            )
+        _sync_membership_or_defer(alliance)
+        for corp in alliance.corporations.all():
+            try:
+                zkill_client.update_corporation_stats(corp)
+            except Exception as c_exc:
+                logger.debug(
+                    "Error syncing zkill stats for member corp %s: %s",
+                    corp.corporation_id,
+                    c_exc,
+                )
         return res
     except HostileAlliance.DoesNotExist:
         logger.warning(

@@ -191,7 +191,7 @@ class TestTasksAndSovEngine(TestCase):
         self.assertEqual(res[1354830081]["primary_timezone"], "EUTZ")
 
     @patch("hostile.services.esi_client.HostileESIClientProvider.fetch_safely")
-    def test_esi_client_sovereignty_modern_and_fallback(self, mock_fetch):
+    def test_esi_client_sovereignty_from_systems(self, mock_fetch):
         client_provider = HostileESIClientProvider()
 
         # Mock the modern client interface
@@ -251,35 +251,6 @@ class TestTasksAndSovEngine(TestCase):
         self.alliance_goons.refresh_from_db()
         self.assertEqual(self.alliance_goons.systems_held_count, 1)
         self.assertEqual(self.alliance_goons.sov_capital, self.system_1dq)
-
-        # 5. Test legacy fallback when GetSovereigntySystems is absent
-        mock_legacy_client = MagicMock()
-        del mock_legacy_client.Sovereignty.GetSovereigntySystems
-        mock_legacy_client.Sovereignty.GetSovereigntyMap = MagicMock()
-        mock_legacy_client.Sovereignty.GetSovereigntyStructures = MagicMock()
-        client_provider._client = mock_legacy_client
-
-        mock_fetch.side_effect = [
-            [
-                {
-                    "system_id": 30004759,
-                    "alliance_id": 1354830081,
-                    "corporation_id": 98599770,
-                }
-            ],
-            [
-                {
-                    "solar_system_id": 30004759,
-                    "alliance_id": 1354830081,
-                    "structure_id": 1034510825648,
-                    "vulnerable_start_time": "2026-10-03T18:00:00Z",
-                }
-            ],
-        ]
-        legacy_map = client_provider.get_sovereignty_map()
-        self.assertEqual(len(legacy_map), 1)
-        legacy_structures = client_provider.get_sovereignty_structures()
-        self.assertEqual(len(legacy_structures), 1)
 
     @patch("hostile.services.esi_client.HostileESIClientProvider.fetch_safely")
     def test_sync_alliance_members_and_corps(self, mock_fetch):

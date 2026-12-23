@@ -157,6 +157,9 @@ CELERY_TASK_ALWAYS_EAGER = True
 CELERY_ALWAYS_EAGER = True
 STRUCTURETIMERS_NOTIFICATIONS_ENABLED = False
 
+# Keeps tests from spending the ESI error budget or querying zKillboard
+TEST_RUNNER = "testauth.runner.OfflineAPITestRunner"
+
 try:
     # Standard Library
     from unittest.mock import MagicMock

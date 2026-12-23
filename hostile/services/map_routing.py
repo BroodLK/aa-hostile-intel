@@ -7,10 +7,11 @@ and stargate jump counts across New Eden.
 # Standard Library
 import logging
 import math
+from collections import defaultdict, deque
 from typing import Any
 
 # Third Party
-from eve_sde.models import SolarSystem
+from eve_sde.models import SolarSystem, Stargate
 
 # Django
 from django.core.cache import cache
@@ -28,8 +29,11 @@ class MapRoutingService:
     and stargate jump counts across New Eden.
     """
 
-    # 1 Light Year = 9,460,730,472,580,800 meters
-    METERS_PER_LY = 9.4607304725808e15
+    # EVE rounds the light year for jump ranges, so this is deliberately not the real value:
+    # https://developers.eveonline.com/docs/guides/map-data/#jump-drives
+    METERS_PER_LY = 9.46e15
+
+    SHORTEST_FLAGS = ("shortest", "short", "shorter")
 
     @classmethod
     def calculate_ly_distance(
@@ -73,6 +77,37 @@ class MapRoutingService:
             return None
 
     @classmethod
+    def _get_jumps_from(cls, origin_id: int) -> dict[int, int] | None:
+        """
+        Maps every system reachable through stargates to its jump count from the origin.
+        Returns None if the SDE stargates have not been imported.
+        """
+        cache_key = f"hostile_sde_jumps_from_{origin_id}"
+        jumps = cache.get(cache_key)
+        if jumps is not None:
+            return jumps
+
+        neighbors = defaultdict(list)
+        for source, destination in Stargate.objects.exclude(
+            solar_system_id=None
+        ).values_list("solar_system_id", "destination_id"):
+            if destination:
+                neighbors[source].append(destination)
+        if not neighbors:
+            return None
+
+        jumps = {origin_id: 0}
+        queue = deque([origin_id])
+        while queue:
+            current = queue.popleft()
+            for neighbor in neighbors[current]:
+                if neighbor not in jumps:
+                    jumps[neighbor] = jumps[current] + 1
+                    queue.append(neighbor)
+        cache.set(cache_key, jumps, timeout=86400)
+        return jumps
+
+    @classmethod
     def calculate_stargate_jumps(
         cls,
         origin: SolarSystem | None,
@@ -80,14 +115,19 @@ class MapRoutingService:
         flag: str = "shortest",
     ) -> int | None:
         """
-        Calculates number of stargate jumps from origin to destination via ESI route API.
-        Default flag is 'shortest' (shortest route).
-        Uses long-lived cache since New Eden stargate topologies are static.
+        Calculates number of stargate jumps from origin to destination.
+        The default 'shortest' route comes from the SDE stargate map. ESI is only asked for
+        security-weighted routes, or when the SDE stargates have not been imported.
         """
         if not origin or not destination:
             return None
         if origin.id == destination.id:
             return 0
+
+        if str(flag).lower() in cls.SHORTEST_FLAGS:
+            sde_jumps = cls._get_jumps_from(origin.id)
+            if sde_jumps is not None:
+                return sde_jumps.get(destination.id)
 
         cache_key = f"hostile_route_jumps_{origin.id}_{destination.id}_{flag}"
         cached = cache.get(cache_key)

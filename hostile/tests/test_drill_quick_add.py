@@ -43,7 +43,7 @@ class DrillQuickAddTests(TestCase):
         category = ItemCategory.objects.create(id=65, name="Structure")
         group = ItemGroup.objects.create(id=4807, name="Moon Drill", category=category)
         cls.metenox = ItemType.objects.create(
-            id=81826, name="Metenox Moon Drill", group=group
+            id=81826, name="Metenox Moon Drill", group=group, published=True
         )
         region = Region.objects.create(id=10000058, name="Fountain")
         constellation = Constellation.objects.create(

@@ -11,6 +11,7 @@ from eve_sde.models import ItemType, SolarSystem
 
 # AA Hostile Intel
 from hostile.models import normalize_structure_name
+from hostile.sde import find_item_type
 
 KNOWN_STRUCTURE_KEYWORDS = {
     "keepstar",
@@ -183,7 +184,7 @@ class DScanParser:
                     distance = parts[2]
             elif len(parts) == 3:
                 # Format: <name> <type_name> <distance> or <type_name> <name> <distance>
-                cand_type = ItemType.objects.filter(name__iexact=parts[0]).first()
+                cand_type = find_item_type(parts[0])
                 if cand_type:
                     type_name = parts[0]
                     name = parts[1]
@@ -199,9 +200,7 @@ class DScanParser:
                 name = parts[0]
                 type_name = parts[0]
 
-            item_type = ItemType.objects.filter(name__iexact=type_name).first()
-            if not item_type and type_name:
-                item_type = ItemType.objects.filter(name__icontains=type_name).first()
+            item_type = find_item_type(type_name, partial=True)
 
             # Attempt to infer solar system name from structure/celestial name
             if not detected_system and name:

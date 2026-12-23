@@ -27,6 +27,7 @@ from hostile.models import (
     SystemTag,
     normalize_structure_name,
 )
+from hostile.sde import find_item_type
 from hostile.services.reinforcement_calculator import (
     LocationSecurity,
     PowerState,
@@ -520,6 +521,10 @@ class StructureTypeChoiceField(forms.ModelChoiceField):
                 )
             )
 
+            # Drop NPC and test variants, which the SDE marks as unpublished. The deployable
+            # Customs Office is also unpublished, so it has to be kept by name.
+            qs = qs.filter(models.Q(published=True) | models.Q(name="Customs Office"))
+
             # Exclude wrecks, blueprints, plates/modules, assembly arrays, test items, tutorial AIR items, and NPC diamond structures
             qs = qs.exclude(
                 models.Q(name__icontains="Wreck")
@@ -567,7 +572,7 @@ class StructureTypeChoiceField(forms.ModelChoiceField):
         if isinstance(value, ItemType):
             return value
         if isinstance(value, str) and not value.isdigit():
-            obj = ItemType.objects.filter(name__iexact=value.strip()).first()
+            obj = find_item_type(value.strip())
             if obj:
                 return obj
         return super().to_python(value)

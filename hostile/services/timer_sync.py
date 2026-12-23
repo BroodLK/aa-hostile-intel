@@ -15,6 +15,9 @@ from django.apps import apps
 from django.contrib.auth.models import User
 from django.utils import timezone
 
+# AA Hostile Intel
+from hostile.sde import find_item_type
+
 logger = logging.getLogger(__name__)
 
 # Thread-local storage to prevent infinite signal loops between StructureTimer and external timers
@@ -208,13 +211,15 @@ class TimerSyncService:
         if eve_system:
             return eve_system
 
-        # Attempt to use ESI get_or_create if network is available
-        try:
-            return EveSolarSystem.objects.get_or_create_esi(id=solar_system.id)[0]
-        except Exception:
-            pass
+        # Only ask ESI when the local SDE cannot place the system on the map
+        constellation = getattr(solar_system, "constellation", None)
+        if not constellation or not getattr(constellation, "region", None):
+            try:
+                return EveSolarSystem.objects.get_or_create_esi(id=solar_system.id)[0]
+            except Exception:
+                pass
 
-        # Local database creation fallback
+        # Create from the local SDE
         try:
             region_id = getattr(solar_system, "region_id", 10000001) or 10000001
             region_name = "Universe Region"
@@ -252,6 +257,9 @@ class TimerSyncService:
                 defaults={
                     "name": solar_system.name,
                     "eve_constellation": constellation,
+                    "position_x": getattr(solar_system, "x", None),
+                    "position_y": getattr(solar_system, "y", None),
+                    "position_z": getattr(solar_system, "z", None),
                     "security_status": getattr(solar_system, "security_status", 0.0)
                     or 0.0,
                 },
@@ -280,11 +288,15 @@ class TimerSyncService:
         if eve_type:
             return eve_type
 
-        try:
-            return EveType.objects.get_or_create_esi(id=item_type.id)[0]
-        except Exception:
-            pass
+        # Only ask ESI when the local SDE cannot classify the type
+        item_group = getattr(item_type, "group", None)
+        if not item_group or not getattr(item_group, "category", None):
+            try:
+                return EveType.objects.get_or_create_esi(id=item_type.id)[0]
+            except Exception:
+                pass
 
+        # Create from the local SDE
         try:
             category_id = getattr(item_type, "category_id", 65) or 65
             category_name = "Structure"
@@ -295,7 +307,7 @@ class TimerSyncService:
 
             category, _ = EveCategory.objects.get_or_create(
                 id=category_id,
-                defaults={"name": category_name},
+                defaults={"name": category_name, "published": True},
             )
 
             group_id = getattr(item_type, "group_id", 1657) or 1657
@@ -306,7 +318,11 @@ class TimerSyncService:
 
             group, _ = EveGroup.objects.get_or_create(
                 id=group_id,
-                defaults={"name": group_name, "eve_category": category},
+                defaults={
+                    "name": group_name,
+                    "eve_category": category,
+                    "published": True,
+                },
             )
 
             type_obj, _ = EveType.objects.get_or_create(
@@ -314,6 +330,13 @@ class TimerSyncService:
                 defaults={
                     "name": item_type.name,
                     "eve_group": group,
+                    "description": getattr(item_type, "description", "") or "",
+                    "capacity": getattr(item_type, "capacity", None),
+                    "mass": getattr(item_type, "mass", None),
+                    "packaged_volume": getattr(item_type, "packaged_volume", None),
+                    "portion_size": getattr(item_type, "portion_size", None),
+                    "radius": getattr(item_type, "radius", None),
+                    "volume": getattr(item_type, "volume", None),
                     "published": True,
                 },
             )
@@ -374,9 +397,7 @@ class TimerSyncService:
         if type_obj:
             return type_obj
 
-        type_obj = ItemType.objects.filter(
-            name__iexact=getattr(eve_type, "name", "")
-        ).first()
+        type_obj = find_item_type(getattr(eve_type, "name", ""))
         if type_obj:
             return type_obj
 
@@ -1043,8 +1064,8 @@ class TimerSyncService:
                 from eve_sde.models import ItemType
 
                 item_type = (
-                    ItemType.objects.filter(name__iexact="Astrahus").first()
-                    or ItemType.objects.first()
+                    find_item_type("Astrahus")
+                    or ItemType.objects.filter(published=True).first()
                 )
             except Exception:
                 pass
@@ -1575,16 +1596,14 @@ class TimerSyncService:
 
             # Resolve solar system by name
             # Third Party
-            from eve_sde.models import ItemType, SolarSystem
+            from eve_sde.models import SolarSystem
 
             solar_system = SolarSystem.objects.filter(
                 name__iexact=tb_timer.system
             ).first()
 
             # Resolve structure type from choice string
-            item_type = ItemType.objects.filter(
-                name__icontains=tb_timer.structure
-            ).first()
+            item_type = find_item_type(tb_timer.structure, partial=True)
 
             tb_objective = getattr(tb_timer, "objective", "")
             is_friendly = str(tb_objective).lower() == "friendly"

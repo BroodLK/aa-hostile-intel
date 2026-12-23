@@ -6,7 +6,6 @@ ESI Client Provider and error handling wrapper modeled after Corptools
 import hashlib
 import json
 import re
-import time
 from collections.abc import Callable
 from typing import Any
 
@@ -14,22 +13,40 @@ from typing import Any
 from django.core.cache import cache
 
 # Alliance Auth
-import esi
 from allianceauth.services.hooks import get_extension_logger
-from esi.openapi_clients import (
-    ESIClientProvider,
+from esi.exceptions import (
+    ESIBucketLimitException,
     ESIErrorLimitException,
     HTTPClientError,
     HTTPNotModified,
     HTTPServerError,
-    HTTPStatusError,
 )
+from esi.openapi_clients import ESIClientProvider
+from esi.rate_limiting import ESIRateLimitBucket, ESIRateLimits
 
 # AA Hostile Intel
-from hostile import __appname__, __url__, __version__
+from hostile import (
+    __appname__,
+    __esi_compatibility_date__,
+    __url__,
+    __version__,
+)
 from hostile.services.circuit_breaker import esi_circuit_breaker
 
 logger = get_extension_logger(__name__)
+
+# Raised by every client method when ESI asks us to back off. Celery tasks let these
+# reach ``esi.decorators.rate_limit_retry_task``; views degrade to cached/empty data.
+ESI_LIMIT_EXCEPTIONS = (ESIErrorLimitException, ESIBucketLimitException)
+
+# Length of ESI's error limit window, for responses that do not say when it resets.
+ESI_ERROR_LIMIT_WINDOW = 60
+
+# Request body limits from the ESI spec
+MAX_UNIVERSE_NAMES_IDS = 1000
+MAX_UNIVERSE_IDS_NAMES = 500
+MAX_UNIVERSE_IDS_NAME_LENGTH = 100
+MAX_AFFILIATION_IDS = 1000
 
 
 def _normalize_esi_data(data: Any) -> Any:
@@ -115,14 +132,31 @@ def _get_esi_cache_key(op_func: Callable, args: tuple, kwargs: dict) -> str:
     return f"hostile_esi_res_{h}"
 
 
+def _chunks(items: list, size: int):
+    """Yields consecutive slices of at most ``size`` items"""
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def _first(result: Any) -> Any:
+    """Unwraps the single object that ``results()`` returns inside a list"""
+    if isinstance(result, list):
+        return result[0] if result else None
+    return result
+
+
+def _flat(result: list) -> list:
+    """Unwraps a list payload that arrives nested inside another list"""
+    if result and isinstance(result[0], list):
+        return result[0]
+    return result
+
+
 class HostileESIClientProvider(ESIClientProvider):
-    """ESI Client Provider for Hostile Intel with rate limiting backoff, error resilience, and 304 cache activation"""
+    """ESI Client Provider for Hostile Intel with error resilience and 304 cache activation"""
 
     def __init__(self, **kwargs):
-        kwargs.setdefault(
-            "compatibility_date",
-            getattr(esi, "__esi_compatibility_date__", "2026-08-18"),
-        )
+        kwargs.setdefault("compatibility_date", __esi_compatibility_date__)
         kwargs.setdefault("ua_appname", __appname__)
         kwargs.setdefault("ua_version", __version__)
         kwargs.setdefault("ua_url", __url__)
@@ -130,15 +164,11 @@ class HostileESIClientProvider(ESIClientProvider):
             "operations",
             [
                 "PostRoute",
-                "GetRouteOriginDestination",
                 "GetSovereigntySystems",
                 "GetSovereigntyCampaigns",
-                "GetSovereigntyMap",
-                "GetSovereigntyStructures",
                 "PostUniverseNames",
                 "PostUniverseIds",
                 "PostCharactersAffiliation",
-                "GetAlliances",
                 "GetAlliancesAllianceId",
                 "GetAlliancesAllianceIdCorporations",
                 "GetCorporationsCorporationId",
@@ -146,57 +176,81 @@ class HostileESIClientProvider(ESIClientProvider):
         )
         super().__init__(**kwargs)
 
-    def fetch_safely(
-        self,
-        op_func: Callable,
-        *args,
-        max_retries: int = 3,
-        backoff_base: float = 2.0,
-        **kwargs,
-    ) -> Any | None:
-        """Executes an ESI operation with retry on 420 rate limit, transient 5xx errors, circuit breaker guard, and 304 cache retrieval with force-refresh fallback"""
+    @staticmethod
+    def _cached_payload(cache_key: str) -> Any | None:
+        try:
+            return cache.get(cache_key)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _store_payload(cache_key: str, result: Any) -> Any | None:
+        normalized = _normalize_esi_data(result)
+        if normalized is not None:
+            try:
+                cache.set(cache_key, normalized, timeout=86400)
+            except Exception as exc:
+                logger.debug(
+                    "Failed to store ESI payload in cache (%s): %s", cache_key, exc
+                )
+        esi_circuit_breaker.record_success()
+        return normalized
+
+    @staticmethod
+    def _raise_error_limit(exc: Exception) -> None:
+        """Re-raises an error limit with a usable reset time, holding back later calls until then"""
+        reset = getattr(exc, "reset", None)
+        if not reset:
+            # django-esi only learns the reset time from a header ESI does not send
+            # with its 420s, so block a full window under the key it checks itself.
+            reset = ESI_ERROR_LIMIT_WINDOW
+            cache.set("esi_error_limit_reset", reset, timeout=reset)
+        raise ESIErrorLimitException(reset=reset) from exc
+
+    @staticmethod
+    def _raise_bucket_limit(op_func: Any, exc: HTTPClientError) -> None:
+        """Converts a 429 into django-esi's bucket exception, honoring Retry-After"""
+        bucket = getattr(op_func, "bucket", None)
+        if not isinstance(bucket, ESIRateLimitBucket):
+            bucket = None
+        headers = {str(k).lower(): v for k, v in dict(exc.headers or {}).items()}
+        try:
+            reset = max(1, int(headers.get("retry-after")))
+        except (TypeError, ValueError):
+            reset = bucket.window if bucket else ESI_ERROR_LIMIT_WINDOW
+        if bucket:
+            # Mark the bucket empty until then so other callers wait as well
+            ESIRateLimits.set_bucket(
+                ESIRateLimitBucket(bucket.slug, bucket.limit, reset), 0
+            )
+        raise ESIBucketLimitException(
+            bucket or _get_esi_op_identifier(op_func), reset
+        ) from exc
+
+    def fetch_safely(self, op_func: Callable, *args, **kwargs) -> Any | None:
+        """
+        Executes an ESI operation behind the circuit breaker, serving the stored payload on 304.
+
+        Returns None when ESI rejects the request or is unavailable. Rate and error limits
+        raise one of ``ESI_LIMIT_EXCEPTIONS``: django-esi tracks those limits and already
+        retries transient connection errors, so there is no sleeping or retrying here.
+        """
         cache_key = _get_esi_cache_key(op_func, args, kwargs)
         if not esi_circuit_breaker.can_execute():
             logger.warning(
                 "ESI circuit breaker is OPEN. Attempting cache fallback for %s",
                 cache_key,
             )
-            try:
-                cached = cache.get(cache_key)
-                if cached is not None:
-                    return cached
-            except Exception:
-                pass
-            return None
+            return self._cached_payload(cache_key)
 
-        for attempt in range(1, max_retries + 1):
+        try:
             try:
                 response = op_func(*args, **kwargs)
                 if hasattr(response, "results"):
-                    res = response.results()
-                else:
-                    res = response
-                normalized = _normalize_esi_data(res)
-                if normalized is not None:
-                    try:
-                        cache.set(cache_key, normalized, timeout=86400)
-                    except Exception as c_exc:
-                        logger.debug(
-                            "Failed to store ESI payload in cache (%s): %s",
-                            cache_key,
-                            c_exc,
-                        )
-                esi_circuit_breaker.record_success()
-                return normalized
+                    response = response.results()
+                return self._store_payload(cache_key, response)
             except HTTPNotModified:
-                logger.debug(
-                    "ESI returned 304 Not Modified, retrieving cached payload from cache (%s)",
-                    cache_key,
-                )
-                try:
-                    cached = cache.get(cache_key)
-                except Exception:
-                    cached = None
+                cached = self._cached_payload(cache_key)
                 if cached is not None:
                     esi_circuit_breaker.record_success()
                     return cached
@@ -204,364 +258,182 @@ class HostileESIClientProvider(ESIClientProvider):
                     "Cache miss on 304 for %s, requesting force refresh from ESI...",
                     cache_key,
                 )
-                try:
-                    if hasattr(op_func, "results"):
-                        res = op_func.results(force_refresh=True, *args, **kwargs)
-                    elif hasattr(op_func, "result"):
-                        res = op_func.result(force_refresh=True, *args, **kwargs)
-                    else:
-                        res = op_func(*args, force_refresh=True, **kwargs)
-                    normalized = _normalize_esi_data(res)
-                    if normalized is not None:
-                        try:
-                            cache.set(cache_key, normalized, timeout=86400)
-                        except Exception:
-                            pass
-                    esi_circuit_breaker.record_success()
-                    return normalized
-                except Exception as ref_exc:
-                    logger.warning("Force refresh on 304 failed: %s", ref_exc)
-                    esi_circuit_breaker.record_failure(ref_exc)
-                    return None
-            except ESIErrorLimitException as exc:
-                esi_circuit_breaker.record_failure(exc)
-                wait_time = backoff_base**attempt + 5.0
-                logger.warning(
-                    "ESI rate limit hit (attempt %d/%d). Sleeping for %.1f seconds: %s",
-                    attempt,
-                    max_retries,
-                    wait_time,
-                    exc,
+                return self._store_payload(
+                    cache_key, op_func.results(*args, force_refresh=True, **kwargs)
                 )
-                time.sleep(wait_time)
-            except (HTTPServerError, HTTPStatusError) as exc:
-                status_code = getattr(exc, "status_code", getattr(exc, "code", 500))
-                if status_code == 304:
-                    logger.debug(
-                        "ESI returned 304 Not Modified status code, retrieving cached payload (%s)",
-                        cache_key,
-                    )
-                    try:
-                        cached = cache.get(cache_key)
-                    except Exception:
-                        cached = None
-                    if cached is not None:
-                        esi_circuit_breaker.record_success()
-                        return cached
-                    logger.info(
-                        "Cache miss on 304 for %s, requesting force refresh from ESI...",
-                        cache_key,
-                    )
-                    try:
-                        if hasattr(op_func, "results"):
-                            res = op_func.results(force_refresh=True, *args, **kwargs)
-                        elif hasattr(op_func, "result"):
-                            res = op_func.result(force_refresh=True, *args, **kwargs)
-                        else:
-                            res = op_func(*args, force_refresh=True, **kwargs)
-                        normalized = _normalize_esi_data(res)
-                        if normalized is not None:
-                            try:
-                                cache.set(cache_key, normalized, timeout=86400)
-                            except Exception:
-                                pass
-                        esi_circuit_breaker.record_success()
-                        return normalized
-                    except Exception as ref_exc:
-                        logger.warning("Force refresh on 304 failed: %s", ref_exc)
-                        esi_circuit_breaker.record_failure(ref_exc)
-                        return None
-                if status_code in [420, 500, 502, 503, 504]:
-                    esi_circuit_breaker.record_failure(exc)
-                    wait_time = backoff_base**attempt
-                    logger.warning(
-                        "ESI error %s on attempt %d/%d. Retrying in %.1f seconds...",
-                        status_code,
-                        attempt,
-                        max_retries,
-                        wait_time,
-                    )
-                    time.sleep(wait_time)
-                else:
-                    logger.error("Non-retriable ESI status error: %s", exc)
-                    raise
-            except HTTPClientError as exc:
-                logger.warning("ESI 4xx Client Error: %s", exc)
-                return None
-            except Exception as exc:
-                esi_circuit_breaker.record_failure(exc)
-                logger.error("Unexpected error querying ESI: %s", exc, exc_info=True)
-                if attempt == max_retries:
-                    raise
-                time.sleep(backoff_base**attempt)
-        return None
+        except ESIErrorLimitException as exc:
+            logger.warning("ESI error limit hit: %s", exc)
+            self._raise_error_limit(exc)
+        except ESIBucketLimitException as exc:
+            logger.warning("ESI rate limit hit: %s", exc)
+            raise
+        except HTTPClientError as exc:
+            if exc.status_code == 420:
+                self._raise_error_limit(exc)
+            if exc.status_code == 429:
+                logger.warning("ESI rate limit hit: %s", exc)
+                self._raise_bucket_limit(op_func, exc)
+            logger.warning("ESI 4xx Client Error: %s", exc)
+            return None
+        except HTTPServerError as exc:
+            esi_circuit_breaker.record_failure(exc)
+            logger.warning("ESI server error: %s", exc)
+            return None
+        except Exception as exc:
+            esi_circuit_breaker.record_failure(exc)
+            raise
+
+    def _fetch(self, tag: str, operation: str, **kwargs) -> Any | None:
+        """Runs an operation, returning None on any failure except rate and error limits"""
+        try:
+            return self.fetch_safely(
+                getattr(getattr(self.client, tag), operation), **kwargs
+            )
+        except ESI_LIMIT_EXCEPTIONS:
+            raise
+        except Exception as exc:
+            logger.error("ESI operation %s failed: %s", operation, exc)
+            return None
 
     def get_sovereignty_systems(self) -> list[dict[str, Any]]:
         """Fetches public sovereignty systems data (Equinox ESI)"""
-        try:
-            if hasattr(self.client, "Sovereignty") and hasattr(
-                self.client.Sovereignty, "GetSovereigntySystems"
-            ):
-                raw = self.fetch_safely(self.client.Sovereignty.GetSovereigntySystems)
-                if not raw:
-                    return []
-                if isinstance(raw, list):
-                    if (
-                        len(raw) > 0
-                        and isinstance(raw[0], dict)
-                        and "solar_systems" in raw[0]
-                    ):
-                        return raw[0]["solar_systems"] or []
-                    return raw
-                elif isinstance(raw, dict) and "solar_systems" in raw:
-                    return raw["solar_systems"] or []
-            return []
-        except Exception as exc:
-            logger.error("Failed to fetch sovereignty systems: %s", exc)
-            return []
+        raw = self._fetch("Sovereignty", "GetSovereigntySystems")
+        if isinstance(raw, list) and raw and isinstance(raw[0], dict):
+            if "solar_systems" not in raw[0]:
+                return raw
+            raw = raw[0]
+        if isinstance(raw, dict):
+            return raw.get("solar_systems") or []
+        return []
 
     def get_sovereignty_map(self) -> list[dict[str, Any]]:
-        """Fetches public sovereignty map. Uses GetSovereigntySystems (modern ESI) with fallback to GetSovereigntyMap (legacy)."""
-        if hasattr(self.client, "Sovereignty") and hasattr(
-            self.client.Sovereignty, "GetSovereigntySystems"
-        ):
-            systems = self.get_sovereignty_systems()
-            if systems:
-                map_data = []
-                for s in systems:
-                    if not isinstance(s, dict):
-                        continue
-                    solar_system_id = s.get("solar_system_id")
-                    claim = s.get("claim") or {}
-                    alliance_data = claim.get("alliance") or {}
-                    faction_data = claim.get("faction") or {}
-                    alliance_id = alliance_data.get("alliance_id")
-                    corporation_id = alliance_data.get("corporation_id")
-                    faction_id = faction_data.get("faction_id")
-                    is_capital = alliance_data.get("is_capital_system", False)
-                    if alliance_id or corporation_id or faction_id:
-                        map_data.append(
-                            {
-                                "solar_system_id": solar_system_id,
-                                "alliance_id": alliance_id,
-                                "corporation_id": corporation_id,
-                                "faction_id": faction_id,
-                                "is_capital_system": is_capital,
-                            }
-                        )
-                return map_data
-
-        try:
-            if hasattr(self.client, "Sovereignty") and hasattr(
-                self.client.Sovereignty, "GetSovereigntyMap"
-            ):
-                raw_map = (
-                    self.fetch_safely(self.client.Sovereignty.GetSovereigntyMap) or []
+        """Lists the owner of every claimed system, derived from the sovereignty systems data"""
+        map_data = []
+        for s in self.get_sovereignty_systems():
+            if not isinstance(s, dict):
+                continue
+            claim = s.get("claim") or {}
+            alliance_data = claim.get("alliance") or {}
+            faction_data = claim.get("faction") or {}
+            alliance_id = alliance_data.get("alliance_id")
+            corporation_id = alliance_data.get("corporation_id")
+            faction_id = faction_data.get("faction_id")
+            if alliance_id or corporation_id or faction_id:
+                map_data.append(
+                    {
+                        "solar_system_id": s.get("solar_system_id"),
+                        "alliance_id": alliance_id,
+                        "corporation_id": corporation_id,
+                        "faction_id": faction_id,
+                        "is_capital_system": alliance_data.get(
+                            "is_capital_system", False
+                        ),
+                    }
                 )
-                if raw_map:
-                    normalized_map = []
-                    for item in raw_map:
-                        if not isinstance(item, dict):
-                            continue
-                        sys_id = item.get("solar_system_id") or item.get("system_id")
-                        aid = item.get("alliance_id")
-                        cid = item.get("corporation_id")
-                        fid = item.get("faction_id")
-                        normalized_map.append(
-                            {
-                                "solar_system_id": sys_id,
-                                "system_id": sys_id,
-                                "alliance_id": aid,
-                                "corporation_id": cid,
-                                "faction_id": fid,
-                                "is_capital_system": item.get(
-                                    "is_capital_system", False
-                                ),
-                            }
-                        )
-                    return normalized_map
-                return raw_map
-        except Exception as exc:
-            logger.error("Failed to fetch legacy sovereignty map: %s", exc)
-        return []
+        return map_data
 
     def get_sovereignty_structures(self) -> list[dict[str, Any]]:
-        """Fetches public sovereignty structures (I-Hubs, TCUs, vulnerability times). Uses GetSovereigntySystems with fallback to GetSovereigntyStructures."""
-        if hasattr(self.client, "Sovereignty") and hasattr(
-            self.client.Sovereignty, "GetSovereigntySystems"
-        ):
-            systems = self.get_sovereignty_systems()
-            if systems:
-                structures_data = []
-                for s in systems:
-                    if not isinstance(s, dict):
-                        continue
-                    solar_system_id = s.get("solar_system_id")
-                    claim = s.get("claim") or {}
-                    alliance_data = claim.get("alliance") or {}
-                    alliance_id = alliance_data.get("alliance_id")
-                    hub = alliance_data.get("sovereignty_hub") or {}
-                    vuln = hub.get("vulnerability_window") or {}
-                    vuln_start = vuln.get("start")
-                    vuln_end = vuln.get("end")
-                    dev = alliance_data.get("development") or {}
-                    adm = dev.get("activity_defense_multiplier")
-                    structure_id = hub.get("id")
-                    if alliance_id and (vuln_start or structure_id):
-                        structures_data.append(
-                            {
-                                "solar_system_id": solar_system_id,
-                                "alliance_id": alliance_id,
-                                "structure_id": structure_id,
-                                "vulnerable_start_time": vuln_start,
-                                "vulnerable_end_time": vuln_end,
-                                "vulnerability_occupancy_level": adm,
-                                "structure_type_id": 32226,
-                            }
-                        )
-                return structures_data
-
-        try:
-            if hasattr(self.client, "Sovereignty") and hasattr(
-                self.client.Sovereignty, "GetSovereigntyStructures"
-            ):
-                return (
-                    self.fetch_safely(self.client.Sovereignty.GetSovereigntyStructures)
-                    or []
+        """Lists sovereignty hubs and their vulnerability windows, derived from the sovereignty systems data"""
+        structures_data = []
+        for s in self.get_sovereignty_systems():
+            if not isinstance(s, dict):
+                continue
+            alliance_data = (s.get("claim") or {}).get("alliance") or {}
+            alliance_id = alliance_data.get("alliance_id")
+            hub = alliance_data.get("sovereignty_hub") or {}
+            vuln = hub.get("vulnerability_window") or {}
+            dev = alliance_data.get("development") or {}
+            if alliance_id and (vuln.get("start") or hub.get("id")):
+                structures_data.append(
+                    {
+                        "solar_system_id": s.get("solar_system_id"),
+                        "alliance_id": alliance_id,
+                        "structure_id": hub.get("id"),
+                        "vulnerable_start_time": vuln.get("start"),
+                        "vulnerable_end_time": vuln.get("end"),
+                        "vulnerability_occupancy_level": dev.get(
+                            "activity_defense_multiplier"
+                        ),
+                        "structure_type_id": 32226,
+                    }
                 )
-        except Exception as exc:
-            logger.error("Failed to fetch legacy sovereignty structures: %s", exc)
-        return []
+        return structures_data
 
     def get_sovereignty_campaigns(self) -> list[dict[str, Any]]:
         """Fetches active sovereignty contest campaigns"""
-        try:
-            return (
-                self.fetch_safely(self.client.Sovereignty.GetSovereigntyCampaigns) or []
-            )
-        except Exception as exc:
-            logger.error("Failed to fetch sovereignty campaigns: %s", exc)
-            return []
+        return self._fetch("Sovereignty", "GetSovereigntyCampaigns") or []
 
     def post_universe_names(self, ids: list[int]) -> list[dict[str, Any]]:
         """Resolves entity IDs (Alliances, Corporations, Characters) to names and categories"""
-        if not ids:
-            return []
-        try:
-            ids_list = list(set(ids))
-            return (
-                self.fetch_safely(self.client.Universe.PostUniverseNames, body=ids_list)
-                or []
+        results = []
+        for chunk in _chunks(sorted(set(ids or []), key=str), MAX_UNIVERSE_NAMES_IDS):
+            results.extend(
+                self._fetch("Universe", "PostUniverseNames", body=chunk) or []
             )
-        except Exception as exc:
-            logger.error("Failed to resolve universe names: %s", exc)
-            return []
+        return results
 
     def post_universe_ids(self, names: list[str]) -> dict[str, Any]:
         """Resolves entity names (Alliances, Corporations, Characters) to IDs and categories"""
-        if not names:
-            return {}
-        try:
-            names_list = list(set(names))
-            res = self.fetch_safely(
-                self.client.Universe.PostUniverseIds, body=names_list
-            )
-            if isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
-                return res[0]
-            if isinstance(res, dict):
-                return res
-            return {}
-        except Exception as exc:
-            logger.error("Failed to resolve universe IDs: %s", exc)
-            return {}
+        # A single name of invalid length makes ESI reject the whole request
+        valid_names = sorted(
+            {n for n in names or [] if n and len(n) <= MAX_UNIVERSE_IDS_NAME_LENGTH}
+        )
+        results: dict[str, Any] = {}
+        for chunk in _chunks(valid_names, MAX_UNIVERSE_IDS_NAMES):
+            found = _first(self._fetch("Universe", "PostUniverseIds", body=chunk))
+            if isinstance(found, dict):
+                for category, entries in found.items():
+                    results.setdefault(category, []).extend(entries or [])
+        return results
 
     def post_characters_affiliation(
         self, character_ids: list[int]
     ) -> list[dict[str, Any]]:
         """Fetches character affiliations (corporation_id, alliance_id)"""
-        if not character_ids:
-            return []
-        try:
-            ids_list = list(set(character_ids))
-            if hasattr(self.client, "Character") and hasattr(
-                self.client.Character, "PostCharactersAffiliation"
-            ):
-                res = self.fetch_safely(
-                    self.client.Character.PostCharactersAffiliation, body=ids_list
+        results = []
+        for chunk in _chunks(
+            sorted(set(character_ids or []), key=str), MAX_AFFILIATION_IDS
+        ):
+            results.extend(
+                _flat(
+                    self._fetch("Character", "PostCharactersAffiliation", body=chunk)
+                    or []
                 )
-                if isinstance(res, list) and len(res) > 0 and isinstance(res[0], list):
-                    return res[0]
-                return res or []
-            return []
-        except Exception as exc:
-            logger.error("Failed to fetch character affiliations: %s", exc)
-            return []
+            )
+        return results
 
-    def get_alliance_corporations(self, alliance_id: int) -> list[int]:
-        """Fetches public member corporation IDs for an alliance"""
+    def get_alliance_corporations(self, alliance_id: int) -> list[int] | None:
+        """Fetches public member corporation IDs for an alliance, or None if ESI could not say"""
         if not alliance_id:
             return []
-        try:
-            if hasattr(self.client, "Alliance") and hasattr(
-                self.client.Alliance, "GetAlliancesAllianceIdCorporations"
-            ):
-                res = self.fetch_safely(
-                    self.client.Alliance.GetAlliancesAllianceIdCorporations,
-                    alliance_id=int(alliance_id),
-                )
-                if not res:
-                    return []
-                if isinstance(res, list) and len(res) > 0 and isinstance(res[0], list):
-                    return res[0]
-                return res or []
-            return []
-        except Exception as exc:
-            logger.error(
-                "Failed to fetch alliance corporations for %s: %s", alliance_id, exc
-            )
-            return []
+        res = self._fetch(
+            "Alliance",
+            "GetAlliancesAllianceIdCorporations",
+            alliance_id=int(alliance_id),
+        )
+        return None if res is None else _flat(res)
 
     def get_corporation_info(self, corporation_id: int) -> dict[str, Any] | None:
         """Fetches public corporation information including member_count, ticker, ceo_id, and name"""
         if not corporation_id:
             return None
-        try:
-            if hasattr(self.client, "Corporation") and hasattr(
-                self.client.Corporation, "GetCorporationsCorporationId"
-            ):
-                res = self.fetch_safely(
-                    self.client.Corporation.GetCorporationsCorporationId,
-                    corporation_id=int(corporation_id),
-                )
-                if isinstance(res, list) and len(res) > 0:
-                    return res[0]
-                return res
-            return None
-        except Exception as exc:
-            logger.error(
-                "Failed to fetch corporation info for %s: %s", corporation_id, exc
+        return _first(
+            self._fetch(
+                "Corporation",
+                "GetCorporationsCorporationId",
+                corporation_id=int(corporation_id),
             )
-            return None
+        )
 
     def get_alliance_info(self, alliance_id: int) -> dict[str, Any] | None:
         """Fetches public alliance information"""
         if not alliance_id:
             return None
-        try:
-            if hasattr(self.client, "Alliance") and hasattr(
-                self.client.Alliance, "GetAlliancesAllianceId"
-            ):
-                res = self.fetch_safely(
-                    self.client.Alliance.GetAlliancesAllianceId,
-                    alliance_id=int(alliance_id),
-                )
-                if isinstance(res, list) and len(res) > 0:
-                    return res[0]
-                return res
-            return None
-        except Exception as exc:
-            logger.error("Failed to fetch alliance info for %s: %s", alliance_id, exc)
-            return None
+        return _first(
+            self._fetch(
+                "Alliance", "GetAlliancesAllianceId", alliance_id=int(alliance_id)
+            )
+        )
 
     def get_route(
         self,
@@ -569,11 +441,12 @@ class HostileESIClientProvider(ESIClientProvider):
         destination_system_id: int,
         flag: str = "shortest",
         avoid: list[int] | None = None,
-        connections: list[list[int]] | None = None,
+        connections: list[dict[str, int]] | None = None,
     ) -> list[int] | None:
         """
-        Fetches the solar system route from origin to destination via modern ESI PostRoute or legacy GetRouteOriginDestination.
+        Fetches the solar system route from origin to destination via ESI PostRoute.
         Flag options: 'shortest' / 'short' (Shorter), 'secure' / 'safest' (Safer), 'insecure' (LessSecure).
+        Connections are extra one-way links given as {"from": system_id, "to": system_id}.
         Returns list of solar system IDs representing the route path, or None if unreachable.
         """
         if not origin_system_id or not destination_system_id:
@@ -586,90 +459,28 @@ class HostileESIClientProvider(ESIClientProvider):
         flag_lower = str(flag).lower().strip()
         if flag_lower in ("secure", "safest", "safe", "safer"):
             preference = "Safer"
-            legacy_flag = "secure"
         elif flag_lower in ("insecure", "unsafe", "lesssecure"):
             preference = "LessSecure"
-            legacy_flag = "insecure"
         else:
             preference = "Shorter"
-            legacy_flag = "shortest"
 
-        # Modern OpenAPI 3 / Equinox PostRoute
-        try:
-            if hasattr(self.client, "Routes") and hasattr(
-                self.client.Routes, "PostRoute"
-            ):
-                body_payload: dict[str, Any] = {"preference": preference}
-                if avoid:
-                    body_payload["avoid_systems"] = [int(x) for x in avoid]
-                if connections:
-                    body_payload["connections"] = connections
+        body: dict[str, Any] = {"preference": preference}
+        if avoid:
+            body["avoid_systems"] = [int(x) for x in avoid]
+        if connections:
+            body["connections"] = connections
 
-                raw = self.fetch_safely(
-                    self.client.Routes.PostRoute,
-                    origin_system_id=orig_id,
-                    destination_system_id=dest_id,
-                    body=body_payload,
-                )
-                if raw is not None:
-                    if isinstance(raw, list):
-                        if (
-                            len(raw) > 0
-                            and isinstance(raw[0], dict)
-                            and "route" in raw[0]
-                        ):
-                            return [int(x) for x in raw[0]["route"] if str(x).isdigit()]
-                        return [int(x) for x in raw if str(x).isdigit()]
-                    elif isinstance(raw, dict) and "route" in raw:
-                        return [int(x) for x in raw["route"] if str(x).isdigit()]
-                    elif isinstance(raw, int):
-                        return [raw]
-                    return raw
-        except Exception as exc:
-            logger.debug(
-                "PostRoute failed: %s, falling back to legacy route operation", exc
+        raw = _first(
+            self._fetch(
+                "Routes",
+                "PostRoute",
+                origin_system_id=orig_id,
+                destination_system_id=dest_id,
+                body=body,
             )
-
-        # Legacy GetRouteOriginDestination
-        try:
-            if hasattr(self.client, "Routes") and hasattr(
-                self.client.Routes, "GetRouteOriginDestination"
-            ):
-                kwargs: dict[str, Any] = {
-                    "origin": orig_id,
-                    "destination": dest_id,
-                    "flag": legacy_flag,
-                }
-                if avoid:
-                    kwargs["avoid"] = avoid
-                if connections:
-                    kwargs["connections"] = connections
-
-                raw = self.fetch_safely(
-                    self.client.Routes.GetRouteOriginDestination, **kwargs
-                )
-                if raw is not None:
-                    if isinstance(raw, list):
-                        if (
-                            len(raw) > 0
-                            and isinstance(raw[0], dict)
-                            and "route" in raw[0]
-                        ):
-                            return [int(x) for x in raw[0]["route"] if str(x).isdigit()]
-                        return [int(x) for x in raw if str(x).isdigit()]
-                    elif isinstance(raw, dict) and "route" in raw:
-                        return [int(x) for x in raw["route"] if str(x).isdigit()]
-                    elif isinstance(raw, int):
-                        return [raw]
-                    return raw
-        except Exception as exc:
-            logger.warning(
-                "Failed to fetch route from %s to %s (flag=%s): %s",
-                orig_id,
-                dest_id,
-                flag,
-                exc,
-            )
+        )
+        if isinstance(raw, dict) and raw.get("route"):
+            return [int(x) for x in raw["route"]]
         return None
 
 

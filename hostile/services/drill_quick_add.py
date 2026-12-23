@@ -9,6 +9,7 @@ from eve_sde.models import ItemType
 # AA Hostile Intel
 from hostile.parsers.drill_paste import drill_location, parse_drill_paste
 from hostile.parsers.dscan import DScanParser
+from hostile.sde import find_item_type
 from hostile.services.moonmining_integration import MOON_DRILL_GROUP_ID
 
 METENOX_TYPE_NAME = "Metenox Moon Drill"
@@ -30,8 +31,10 @@ ROW_FIELDS = (
 def metenox_item_type() -> ItemType | None:
     """The Metenox Moon Drill type, by name, falling back to the moon drill group."""
     return (
-        ItemType.objects.filter(name__iexact=METENOX_TYPE_NAME).first()
-        or ItemType.objects.filter(group_id=MOON_DRILL_GROUP_ID).order_by("id").first()
+        find_item_type(METENOX_TYPE_NAME)
+        or ItemType.objects.filter(group_id=MOON_DRILL_GROUP_ID)
+        .order_by("-published", "id")
+        .first()
     )
 
 

@@ -7,12 +7,13 @@ import re
 from typing import Any
 
 # Third Party
-from eve_sde.models import ItemType, SolarSystem
+from eve_sde.models import SolarSystem
 
 # AA Hostile Intel
 from hostile.models import normalize_structure_name
 from hostile.parsers.dscan import DScanParser
 from hostile.parsers.eft import StructureFittingParser
+from hostile.sde import find_item_type
 
 
 class StructureHackParser:
@@ -119,11 +120,7 @@ class StructureHackParser:
 
         structure_type = None
         if type_name:
-            structure_type = ItemType.objects.filter(name__iexact=type_name).first()
-            if not structure_type:
-                structure_type = ItemType.objects.filter(
-                    name__icontains=type_name
-                ).first()
+            structure_type = find_item_type(type_name, partial=True)
 
         if not structure_name:
             if solar_system:
@@ -302,11 +299,7 @@ class StructureShowInfoParser:
         # SDE lookups
         structure_type = None
         if type_name:
-            structure_type = ItemType.objects.filter(name__iexact=type_name).first()
-            if not structure_type:
-                structure_type = ItemType.objects.filter(
-                    name__icontains=type_name
-                ).first()
+            structure_type = find_item_type(type_name, partial=True)
 
         solar_system = None
         if system_name:
